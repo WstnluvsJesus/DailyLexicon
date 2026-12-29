@@ -6,7 +6,11 @@ const LENGTH = 5
 const LIMIT = 6
 const DAY = 86_400_000
 const START = Date.UTC(2026, 0, 1)
-const today = () => new Date().toISOString().slice(0, 10)
+// Fixed Central Standard Time (UTC−6): 8:00 a.m. CST is 14:00 UTC year-round.
+const DAILY_RESET_OFFSET = (8 + 6) * 3_600_000
+const DAILY_RESET_LABEL = '8:00 a.m. CST (UTC−6)'
+const puzzleDate = (now = Date.now()) => new Date(now - DAILY_RESET_OFFSET).toISOString().slice(0, 10)
+const nextDailyReset = (now = Date.now()) => (Math.floor((now - DAILY_RESET_OFFSET) / DAY) + 1) * DAY + DAILY_RESET_OFFSET
 
 type Mark = 'correct' | 'present' | 'absent'
 type View = 'Play' | 'Scores' | 'How to play'
@@ -156,7 +160,7 @@ function Help() {
           </div>
           <strong>S</strong> is in the right spot, <strong>T</strong> is in the word but in the wrong spot, and <strong>O, N, E</strong> aren’t in the word.
         </li>
-        <li>A new word unlocks every day at midnight UTC.</li>
+        <li>A new Daily word unlocks every day at {DAILY_RESET_LABEL}.</li>
         <li>In Unlimited mode, each round has one fixed dictionary answer and six guesses. Start another round whenever you’re ready, with no daily wait.</li>
       </ul>
     </main>
@@ -328,7 +332,7 @@ function Puzzle({ date, round, onNext }: { date: string; round?: PlayableRound; 
                 <button type="button" onClick={() => void share()} className={unlimited ? 'min-h-11 rounded-lg border border-slate-400 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100' : primary}>Share my result</button>
               </div>
               {manualShare && <textarea aria-label="Result to copy" readOnly rows={evaluations.length + 2} value={manualShare} onFocus={(event) => event.target.select()} className="mt-3 block w-full rounded-md border border-slate-400 p-2 text-sm" />}
-              {!unlimited && <p className="mt-3 text-sm text-slate-600">A new word unlocks at midnight UTC.</p>}
+              {!unlimited && <p className="mt-3 text-sm text-slate-600">The next Daily word unlocks at {DAILY_RESET_LABEL}.</p>}
             </section>
           ) : (
             <>
@@ -370,7 +374,7 @@ function Puzzle({ date, round, onNext }: { date: string; round?: PlayableRound; 
 }
 
 export default function App() {
-  const [date, setDate] = useState(today)
+  const [date, setDate] = useState(puzzleDate)
   const [mode, setMode] = useState<Mode>('Daily')
   const [round, setRound] = useState(readRound)
   const [roundError, setRoundError] = useState(false)
@@ -398,12 +402,20 @@ export default function App() {
     }
   }, [mode, round, retry])
   useEffect(() => {
-    const update = () => setDate(today())
-    const interval = window.setInterval(update, 1000)
+    let timer: number | undefined
+    const update = () => {
+      window.clearTimeout(timer)
+      const now = Date.now()
+      setDate(puzzleDate(now))
+      timer = window.setTimeout(update, nextDailyReset(now) - now)
+    }
+    update()
     window.addEventListener('focus', update)
+    document.addEventListener('visibilitychange', update)
     return () => {
-      window.clearInterval(interval)
+      window.clearTimeout(timer)
       window.removeEventListener('focus', update)
+      document.removeEventListener('visibilitychange', update)
     }
   }, [])
   function playNext() {
