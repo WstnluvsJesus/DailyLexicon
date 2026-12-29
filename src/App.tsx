@@ -10,7 +10,10 @@ const today = () => new Date().toISOString().slice(0, 10)
 
 type Mark = 'correct' | 'present' | 'absent'
 type View = 'Play' | 'Scores' | 'How to play'
+type Mode = 'Daily' | 'Unlimited'
 type Progress = { guesses: string[]; nickname: string }
+type Round = { number: number; wordIndex: number }
+const ROUND_KEY = 'dailylexicon:unlimited-round'
 const strengths = { absent: 1, present: 2, correct: 3 }
 const descriptions = { correct: 'right spot', present: 'wrong spot', absent: 'not in the word' }
 const colors = {
@@ -61,6 +64,23 @@ function readProgress(key: string): Progress {
     // Play still works when browser storage is unavailable.
   }
   return { guesses: [], nickname: '' }
+}
+
+function nextRound(previous?: Round): Round {
+  const choices = WORDS.length - (previous ? 1 : 0)
+  const pick = Math.floor(Math.random() * choices)
+  return {
+    number: (previous?.number ?? 0) + 1,
+    wordIndex: previous && pick >= previous.wordIndex ? pick + 1 : pick,
+  }
+}
+
+function readRound(): Round {
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(ROUND_KEY) ?? 'null')
+    if (Number.isSafeInteger(saved?.number) && saved.number > 0 && Number.isInteger(saved.wordIndex) && saved.wordIndex >= 0 && saved.wordIndex < WORDS.length) return saved
+  } catch { /* Storage is optional. */ }
+  return nextRound()
 }
 
 function Tile({ letter, mark, small = false }: { letter?: string; mark?: Mark; small?: boolean }) {
@@ -122,16 +142,18 @@ function Help() {
           <strong>S</strong> is in the right spot, <strong>T</strong> is in the word but in the wrong spot, and <strong>O, N, E</strong> aren’t in the word.
         </li>
         <li>A new word unlocks every day at midnight UTC.</li>
+        <li>In Unlimited mode, you still get six guesses per word. Start another round whenever you’re ready, with no daily wait.</li>
       </ul>
     </main>
   )
 }
 
-function Puzzle({ date }: { date: string }) {
+function Puzzle({ date, round, onNext }: { date: string; round?: Round; onNext: () => void }) {
   const day = Math.floor(Date.parse(date) / DAY)
   const number = day - START / DAY + 1
-  const answer = WORDS[day % WORDS.length]
-  const storageKey = `dailylexicon:${date}`
+  const unlimited = round !== undefined
+  const answer = WORDS[round?.wordIndex ?? day % WORDS.length]
+  const storageKey = round ? `dailylexicon:unlimited:${round.number}` : `dailylexicon:${date}`
   const [progress, setProgress] = useState(() => readProgress(storageKey))
   const [view, setView] = useState<View>('Play')
   const [input, setInput] = useState('')
@@ -142,6 +164,7 @@ function Puzzle({ date }: { date: string }) {
   const [manualShare, setManualShare] = useState('')
   const request = useRef<AbortController | null>(null)
   const noticeTimer = useRef<number | undefined>(undefined)
+  const board = useRef<HTMLDivElement>(null)
   const { guesses, nickname } = progress
   const won = guesses.at(-1) === answer
   const finished = won || guesses.length >= LIMIT
@@ -159,6 +182,7 @@ function Puzzle({ date }: { date: string }) {
 
   useEffect(() => () => {
     request.current?.abort()
+    request.current = null
     window.clearTimeout(noticeTimer.current)
   }, [])
 
@@ -181,7 +205,9 @@ function Puzzle({ date }: { date: string }) {
     setChecking(true)
     announce('')
     try {
-      if (!(await checkWord(input, controller.signal))) {
+      const valid = await checkWord(input, controller.signal)
+      if (request.current !== controller) return
+      if (!valid) {
         setShake((value) => value + 1)
         announce(`${input.toUpperCase()} wasn’t found in the dictionary.`)
         return
@@ -190,11 +216,13 @@ function Puzzle({ date }: { date: string }) {
       setInput('')
       announce(input === answer ? `You solved it in ${guesses.length + 1}!` : `Guess ${guesses.length + 1} accepted.`)
     } catch {
-      announce('Couldn’t reach the dictionary. Press Enter to try again.')
+      if (request.current === controller) announce('Couldn’t reach the dictionary. Press Enter to try again.')
     } finally {
       window.clearTimeout(timeout)
-      request.current = null
-      setChecking(false)
+      if (request.current === controller) {
+        request.current = null
+        setChecking(false)
+      }
     }
   }
 
@@ -214,6 +242,7 @@ function Puzzle({ date }: { date: string }) {
       if (target instanceof HTMLElement && (target.isContentEditable || target.closest('input, textarea, select') || (event.key === 'Enter' && target.closest('button, a')))) return
       if (event.key === 'Enter' || event.key === 'Backspace' || /^[a-z]$/i.test(event.key)) {
         event.preventDefault()
+        if (/^[a-z]$/i.test(event.key) && target instanceof HTMLElement && target.closest('button, a')) board.current?.focus()
         press(event.key === 'Enter' ? 'ENTER' : event.key === 'Backspace' ? 'BACK' : event.key)
       }
     }
@@ -222,7 +251,8 @@ function Puzzle({ date }: { date: string }) {
   })
 
   async function share() {
-    const text = `DailyLexicon #${number} ${won ? guesses.length : 'X'}/${LIMIT}\n\n${evaluations.map((row) => row.map((mark) => squares[mark]).join('')).join('\n')}`
+    const label = round ? `DailyLexicon Unlimited · Round ${round.number}` : `DailyLexicon #${number}`
+    const text = `${label} ${won ? guesses.length : 'X'}/${LIMIT}\n\n${evaluations.map((row) => row.map((mark) => squares[mark]).join('')).join('\n')}`
     if (navigator.share) {
       try {
         await navigator.share({ text })
@@ -240,19 +270,14 @@ function Puzzle({ date }: { date: string }) {
   }
 
   return (
-    <div className="mx-auto flex min-h-dvh w-full max-w-[500px] flex-col px-4">
-      <header className="border-b border-slate-200 pt-5 pb-2 text-center">
-        <h1 className="text-[28px] leading-[1.2] font-extrabold tracking-[.04em] text-green-700">DailyLexicon</h1>
-        <p className="mt-1 text-sm text-slate-600">Puzzle #{number} · <time dateTime={date}>{new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(Date.parse(date))}</time></p>
-      </header>
-
-      <div role="status" aria-live="polite" aria-atomic="true" className={notice ? 'pointer-events-none fixed top-[76px] left-1/2 z-20 w-max max-w-[90vw] -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2.5 text-center text-sm font-semibold text-white shadow-sm' : 'sr-only'}>
+    <>
+      <div role="status" aria-live="polite" aria-atomic="true" className={notice ? 'pointer-events-none fixed top-[132px] left-1/2 z-20 w-max max-w-[90vw] -translate-x-1/2 rounded-full bg-slate-900 px-4 py-2.5 text-center text-sm font-semibold text-white shadow-sm' : 'sr-only'}>
         {notice || (checking ? 'Checking the dictionary…' : '')}
       </div>
 
       {view === 'Play' && (
-        <main className="flex flex-1 flex-col items-center pt-9 pb-6">
-          <div aria-label="Guess board" role="group" className="grid w-full max-w-[284px] gap-1.5 min-[401px]:max-w-[314px]">
+        <main className="flex flex-1 flex-col items-center pt-5 pb-6">
+          <div ref={board} tabIndex={-1} aria-label="Guess board" role="group" className="grid w-full max-w-[284px] gap-1.5 focus-visible:outline-2 focus-visible:outline-offset-4 focus-visible:outline-green-700 min-[401px]:max-w-[314px]">
             {Array.from({ length: LIMIT }, (_, row) => {
               const active = row === guesses.length && !finished
               const word = guesses[row] ?? (active ? input : '')
@@ -271,9 +296,9 @@ function Puzzle({ date }: { date: string }) {
           {finished ? (
             <section aria-label="Puzzle result" className="mt-5 w-full rounded-[14px] border border-slate-200 bg-white p-5 text-center">
               <h2 className="text-[22px] font-bold text-green-700">{won ? 'Brilliant!' : 'Out of guesses'}</h2>
-              <p className="mt-2 text-[15px] text-slate-700">Today’s word: <strong className="uppercase">{answer}</strong></p>
-              <p className="text-[15px] text-slate-600">{won ? `You solved it in ${guesses.length}/${LIMIT}.` : 'Better luck tomorrow.'}</p>
-              {!nickname && <form className="mt-4 flex flex-wrap justify-center gap-2" onSubmit={(event) => {
+              <p className="mt-2 text-[15px] text-slate-700">{unlimited ? 'The word was:' : 'Today’s word:'} <strong className="uppercase">{answer}</strong></p>
+              <p className="text-[15px] text-slate-600">{won ? `You solved it in ${guesses.length}/${LIMIT}.` : unlimited ? 'Give another word a try.' : 'Better luck tomorrow.'}</p>
+              {!unlimited && !nickname && <form className="mt-4 flex flex-wrap justify-center gap-2" onSubmit={(event) => {
                 event.preventDefault()
                 if (!name.trim()) { announce('Please enter a nickname.'); return }
                 setProgress((previous) => ({ ...previous, nickname: name.trim() }))
@@ -283,9 +308,12 @@ function Puzzle({ date }: { date: string }) {
                 <button type="submit" className={primary}>Save my result</button>
               </form>}
               {nickname && <p className="mt-3 text-sm text-green-700">Saved in this browser tab as <strong>{nickname}</strong>.</p>}
-              <button type="button" onClick={() => void share()} className={`${primary} mt-4`}>Share my result</button>
+              <div className="mt-4 flex flex-wrap justify-center gap-2">
+                {unlimited && <button type="button" onClick={onNext} className={primary}>Play next word</button>}
+                <button type="button" onClick={() => void share()} className={unlimited ? 'min-h-11 rounded-lg border border-slate-400 px-4 py-2 text-sm font-bold text-slate-700 hover:bg-slate-100' : primary}>Share my result</button>
+              </div>
               {manualShare && <textarea aria-label="Result to copy" readOnly rows={evaluations.length + 2} value={manualShare} onFocus={(event) => event.target.select()} className="mt-3 block w-full rounded-md border border-slate-400 p-2 text-sm" />}
-              <p className="mt-3 text-sm text-slate-600">A new word unlocks at midnight UTC.</p>
+              {!unlimited && <p className="mt-3 text-sm text-slate-600">A new word unlocks at midnight UTC.</p>}
             </section>
           ) : (
             <>
@@ -316,18 +344,25 @@ function Puzzle({ date }: { date: string }) {
       {view === 'How to play' && <Help />}
 
       <nav aria-label="Game views" className="sticky bottom-0 z-10 flex gap-1 border-t border-slate-200 bg-white pt-1.5 pb-[max(6px,env(safe-area-inset-bottom))]">
-        {(['Play', 'Scores', 'How to play'] as const).map((item) => (
+        {(['Play', 'Scores', 'How to play'] as const).filter((item) => !unlimited || item !== 'Scores').map((item) => (
           <button type="button" key={item} aria-current={view === item ? 'page' : undefined} onClick={() => { setView(item); announce('') }} className={`min-h-11 flex-1 cursor-pointer rounded-lg px-1 text-sm font-semibold ${view === item ? 'bg-emerald-50 text-green-700' : 'text-slate-600 hover:bg-slate-100'}`}>
             {item}
           </button>
         ))}
       </nav>
-    </div>
+    </>
   )
 }
 
 export default function App() {
   const [date, setDate] = useState(today)
+  const [mode, setMode] = useState<Mode>('Daily')
+  const [round, setRound] = useState(readRound)
+  const unlimitedButton = useRef<HTMLButtonElement>(null)
+  const number = (Date.parse(date) - START) / DAY + 1
+  useEffect(() => {
+    try { sessionStorage.setItem(ROUND_KEY, JSON.stringify(round)) } catch { /* Storage is optional. */ }
+  }, [round])
   useEffect(() => {
     const update = () => setDate(today())
     const interval = window.setInterval(update, 1000)
@@ -337,5 +372,35 @@ export default function App() {
       window.removeEventListener('focus', update)
     }
   }, [])
-  return <Puzzle key={date} date={date} />
+  function playNext() {
+    try { sessionStorage.removeItem(`dailylexicon:unlimited:${round.number}`) } catch { /* Storage is optional. */ }
+    setRound(nextRound(round))
+    unlimitedButton.current?.focus()
+  }
+
+  return (
+    <div className="mx-auto flex min-h-dvh w-full max-w-[500px] flex-col px-4">
+      <header className="border-b border-slate-200 pt-5 pb-2 text-center">
+        <h1 className="text-[28px] leading-[1.2] font-extrabold tracking-[.04em] text-green-700">DailyLexicon</h1>
+        <p className="mt-1 text-sm text-slate-600" aria-live="polite">
+          {mode === 'Daily' ? <>Puzzle #{number} · <time dateTime={date}>{new Intl.DateTimeFormat(undefined, { month: 'short', day: 'numeric', timeZone: 'UTC' }).format(Date.parse(date))}</time></> : `Unlimited · Round ${round.number}`}
+        </p>
+      </header>
+      <div role="group" aria-label="Game mode" className="mx-auto mt-3 flex gap-1 rounded-xl border border-slate-200 bg-white p-1">
+        {(['Daily', 'Unlimited'] as const).map((item) => (
+          <button
+            key={item}
+            type="button"
+            ref={item === 'Unlimited' ? unlimitedButton : undefined}
+            aria-pressed={mode === item}
+            onClick={() => setMode(item)}
+            className={`min-h-11 min-w-24 cursor-pointer rounded-lg px-3 text-sm font-semibold ${mode === item ? 'bg-emerald-50 text-green-700' : 'text-slate-600 hover:bg-slate-100'}`}
+          >
+            {item}
+          </button>
+        ))}
+      </div>
+      {mode === 'Daily' ? <Puzzle key={date} date={date} onNext={playNext} /> : <Puzzle key={`unlimited:${round.number}`} date={date} round={round} onNext={playNext} />}
+    </div>
+  )
 }
