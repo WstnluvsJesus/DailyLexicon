@@ -12,8 +12,10 @@ type Mark = 'correct' | 'present' | 'absent'
 type View = 'Play' | 'Scores' | 'How to play'
 type Mode = 'Daily' | 'Unlimited'
 type Progress = { guesses: string[]; nickname: string }
-type Round = { number: number; wordIndex: number }
+type PlayableRound = { number: number; answer: string }
+type Round = PlayableRound | { number: number; answer: null; previousAnswer?: string }
 const ROUND_KEY = 'dailylexicon:unlimited-round'
+const isFiveLetterWord = (word: unknown): word is string => typeof word === 'string' && /^[a-z]{5}$/.test(word)
 const strengths = { absent: 1, present: 2, correct: 3 }
 const descriptions = { correct: 'right spot', present: 'wrong spot', absent: 'not in the word' }
 const colors = {
@@ -40,7 +42,7 @@ function score(guess: string, answer: string): Mark[] {
   })
 }
 
-async function checkWord(word: string, signal: AbortSignal) {
+async function checkWord(word: string, signal: AbortSignal, requireExactEntry = false) {
   const response = await fetch(`https://api.dictionaryapi.dev/api/v2/entries/en/${encodeURIComponent(word)}`, { signal })
   if (response.status === 404) {
     const missing = await response.json()
@@ -51,13 +53,13 @@ async function checkWord(word: string, signal: AbortSignal) {
   if (!Array.isArray(entries) || !entries.some((entry) => typeof entry?.word === 'string')) {
     throw new Error('Unexpected dictionary response')
   }
-  return true
+  return !requireExactEntry || entries.some((entry) => entry?.word?.toLowerCase() === word)
 }
 
 function readProgress(key: string): Progress {
   try {
     const saved = JSON.parse(sessionStorage.getItem(key) ?? 'null')
-    if (Array.isArray(saved?.guesses) && saved.guesses.every((word: unknown) => typeof word === 'string' && /^[a-z]{5}$/.test(word))) {
+    if (Array.isArray(saved?.guesses) && saved.guesses.every(isFiveLetterWord)) {
       return { guesses: saved.guesses.slice(0, LIMIT), nickname: typeof saved.nickname === 'string' ? saved.nickname : '' }
     }
   } catch {
@@ -66,21 +68,34 @@ function readProgress(key: string): Progress {
   return { guesses: [], nickname: '' }
 }
 
-function nextRound(previous?: Round): Round {
-  const choices = WORDS.length - (previous ? 1 : 0)
-  const pick = Math.floor(Math.random() * choices)
-  return {
-    number: (previous?.number ?? 0) + 1,
-    wordIndex: previous && pick >= previous.wordIndex ? pick + 1 : pick,
+async function pickAnswer(previousAnswer: string | undefined, signal: AbortSignal) {
+  const { default: list } = await import('./unlimited-words.txt?raw')
+  const candidates = list.split('\n').filter((word) => isFiveLetterWord(word) && word !== previousAnswer)
+  // Sample without replacement and keep API usage bounded.
+  for (let attempt = 0; attempt < 10 && candidates.length > 0; attempt++) {
+    const i = Math.floor(Math.random() * candidates.length)
+    const word = candidates[i]
+    candidates[i] = candidates[candidates.length - 1]
+    candidates.pop()
+    if (await checkWord(word, signal, true)) return word
   }
+  throw new Error('No dictionary answer available')
 }
 
 function readRound(): Round {
   try {
     const saved = JSON.parse(sessionStorage.getItem(ROUND_KEY) ?? 'null')
-    if (Number.isSafeInteger(saved?.number) && saved.number > 0 && Number.isInteger(saved.wordIndex) && saved.wordIndex >= 0 && saved.wordIndex < WORDS.length) return saved
+    if (Number.isSafeInteger(saved?.number) && saved.number > 0) {
+      if (isFiveLetterWord(saved.answer)) return { number: saved.number, answer: saved.answer }
+      if (saved.answer === null) {
+        return { number: saved.number, answer: null, previousAnswer: isFiveLetterWord(saved.previousAnswer) ? saved.previousAnswer : undefined }
+      }
+      // Keep existing rounds pinned to their original answer after upgrading.
+      const legacy = Number.isInteger(saved.wordIndex) ? WORDS[saved.wordIndex] : undefined
+      if (legacy) return { number: saved.number, answer: legacy }
+    }
   } catch { /* Storage is optional. */ }
-  return nextRound()
+  return { number: 1, answer: null }
 }
 
 function Tile({ letter, mark, small = false }: { letter?: string; mark?: Mark; small?: boolean }) {
@@ -142,17 +157,17 @@ function Help() {
           <strong>S</strong> is in the right spot, <strong>T</strong> is in the word but in the wrong spot, and <strong>O, N, E</strong> aren’t in the word.
         </li>
         <li>A new word unlocks every day at midnight UTC.</li>
-        <li>In Unlimited mode, you still get six guesses per word. Start another round whenever you’re ready, with no daily wait.</li>
+        <li>In Unlimited mode, each round has one fixed dictionary answer and six guesses. Start another round whenever you’re ready, with no daily wait.</li>
       </ul>
     </main>
   )
 }
 
-function Puzzle({ date, round, onNext }: { date: string; round?: Round; onNext: () => void }) {
+function Puzzle({ date, round, onNext }: { date: string; round?: PlayableRound; onNext: () => void }) {
   const day = Math.floor(Date.parse(date) / DAY)
   const number = day - START / DAY + 1
   const unlimited = round !== undefined
-  const answer = WORDS[round?.wordIndex ?? day % WORDS.length]
+  const answer = round?.answer ?? WORDS[day % WORDS.length]
   const storageKey = round ? `dailylexicon:unlimited:${round.number}` : `dailylexicon:${date}`
   const [progress, setProgress] = useState(() => readProgress(storageKey))
   const [view, setView] = useState<View>('Play')
@@ -358,11 +373,30 @@ export default function App() {
   const [date, setDate] = useState(today)
   const [mode, setMode] = useState<Mode>('Daily')
   const [round, setRound] = useState(readRound)
+  const [roundError, setRoundError] = useState(false)
+  const [retry, setRetry] = useState(0)
   const unlimitedButton = useRef<HTMLButtonElement>(null)
   const number = (Date.parse(date) - START) / DAY + 1
   useEffect(() => {
     try { sessionStorage.setItem(ROUND_KEY, JSON.stringify(round)) } catch { /* Storage is optional. */ }
   }, [round])
+  useEffect(() => {
+    if (mode !== 'Unlimited' || round.answer !== null) return
+    const controller = new AbortController()
+    let active = true
+    const timeout = window.setTimeout(() => controller.abort(), 12000)
+    void pickAnswer(round.previousAnswer, controller.signal)
+      .then((answer) => {
+        if (active) setRound((current) => current === round ? { number: round.number, answer } : current)
+      })
+      .catch(() => { if (active) setRoundError(true) })
+      .finally(() => window.clearTimeout(timeout))
+    return () => {
+      active = false
+      controller.abort()
+      window.clearTimeout(timeout)
+    }
+  }, [mode, round, retry])
   useEffect(() => {
     const update = () => setDate(today())
     const interval = window.setInterval(update, 1000)
@@ -373,8 +407,10 @@ export default function App() {
     }
   }, [])
   function playNext() {
+    if (round.answer === null) return
     try { sessionStorage.removeItem(`dailylexicon:unlimited:${round.number}`) } catch { /* Storage is optional. */ }
-    setRound(nextRound(round))
+    setRoundError(false)
+    setRound({ number: round.number + 1, answer: null, previousAnswer: round.answer })
     unlimitedButton.current?.focus()
   }
 
@@ -393,14 +429,30 @@ export default function App() {
             type="button"
             ref={item === 'Unlimited' ? unlimitedButton : undefined}
             aria-pressed={mode === item}
-            onClick={() => setMode(item)}
+            onClick={() => {
+              if (mode !== item) setRoundError(false)
+              setMode(item)
+            }}
             className={`min-h-11 min-w-24 cursor-pointer rounded-lg px-3 text-sm font-semibold ${mode === item ? 'bg-emerald-50 text-green-700' : 'text-slate-600 hover:bg-slate-100'}`}
           >
             {item}
           </button>
         ))}
       </div>
-      {mode === 'Daily' ? <Puzzle key={date} date={date} onNext={playNext} /> : <Puzzle key={`unlimited:${round.number}`} date={date} round={round} onNext={playNext} />}
+      {mode === 'Daily' ? <Puzzle key={date} date={date} onNext={playNext} /> : round.answer !== null ? (
+        <Puzzle key={`unlimited:${round.number}`} date={date} round={round} onNext={playNext} />
+      ) : (
+        <main className="flex flex-1 flex-col items-center justify-center py-10 text-center">
+          <p role="status" className="text-sm text-slate-700">
+            {roundError ? 'Couldn’t load a dictionary word. Please try again.' : 'Finding a dictionary word for this round…'}
+          </p>
+          {roundError && <button type="button" className={`${primary} mt-3`} onClick={() => {
+            unlimitedButton.current?.focus()
+            setRoundError(false)
+            setRetry((count) => count + 1)
+          }}>Try again</button>}
+        </main>
+      )}
     </div>
   )
 }
